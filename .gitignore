@@ -1,0 +1,19 @@
+# data (downloaded via scripts/download_data.sh)
+data/raw/*
+!data/raw/.gitkeep
+
+# python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# results / artifacts (regenerate with `make all`)
+results/*.csv
+results/*.log
+figures/*.png
+figures/*.pdf
+
+# macOS
+.DS_Store
