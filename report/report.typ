@@ -502,6 +502,11 @@ Adult 则完全失败：覆盖率 $0.05$（合成样本只覆盖了 $5%$ 的真�
 前文的负结果有一个必须排除的解释：*是不是生成器没调好？* 为此本文在 Bank $1:50$ 上做了 8 组设计消融（2 折），只改生成器、不动其余协议（表 @tab:ablation）。
 
 #figure(
+  image("../figures/fig_ablation.png", width: 92%),
+  caption: [生成器设计消融（Bank，$1:50$，逻辑回归，$2$ 折均值）。左：各变体的 AUC-PR，虚线为默认配置；右：同一批变体的 AUC-PR 与 MMD² 的关系，可见质量在 MMD² $approx 0.005$ 之后饱和。],
+) <fig:ablation>
+
+#figure(
   table(
     columns: (auto, auto, auto, auto, auto, auto),
     align: (left, left, center, center, center, center),

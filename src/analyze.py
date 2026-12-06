@@ -285,22 +285,71 @@ def fig_quality():
     return corr
 
 
+ABL_ORDER = ["base", "T100", "T500", "linear", "no_ema", "steps_4k", "steps_16k", "small_net"]
+ABL_LABEL = {"base": "默认", "T100": "T=100", "T500": "T=500", "linear": "线性调度",
+             "no_ema": "去 EMA", "steps_4k": "4k 步", "steps_16k": "16k 步",
+             "small_net": "隐层 128"}
+
+
 def fig_ablation():
+    """Generator design choices: downstream AUC-PR (truncated axis) and the quality relation.
+
+    A bar chart from zero would hide the entire effect (all variants sit within 0.009), so the
+    left panel uses a dot plot with an explicitly truncated axis; the right panel plots the
+    same variants against MMD^2 to show where the quality-to-benefit relation saturates.
+    """
     df = load("ablation")
     if df.empty:
         return
-    agg = df.groupby("method")["ap"].agg(["mean", "std"]).sort_values("mean")
-    fig, ax = plt.subplots(figsize=(4.4, 2.5))
-    ax.barh(range(len(agg)), agg["mean"], xerr=agg["std"], capsize=2.2,
-            color="#c1121f", edgecolor="none", height=0.68)
-    ax.set_yticks(range(len(agg))); ax.set_yticklabels(agg.index, fontsize=8)
-    ax.set_xlabel("AUC-PR（2 折均值）")
-    ax.grid(axis="x", alpha=0.22, lw=0.5); ax.set_axisbelow(True)
-    for s in ("top", "right"):
-        ax.spines[s].set_visible(False)
+    agg = df.groupby("method")[["ap", "q_mmd", "gen_seconds"]].agg(["mean", "std"])
+    agg.columns = ["_".join(c) for c in agg.columns]
+    names = [m for m in ABL_ORDER if m in agg.index]
+    agg = agg.loc[names]
+
+    fig, axes = plt.subplots(1, 2, figsize=(6.6, 2.35))
+    ax = axes[0]
+    vals = agg["ap_mean"]
+    lo, hi = vals.min(), vals.max()
+    pad = (hi - lo) * 0.45
+    base = vals["base"]
+    ax.axvline(base, color="#c1121f", ls=":", lw=1)
+    for i, m in enumerate(names):
+        ax.scatter([vals[m]], [i], s=26, lw=0,
+                   color="#c1121f" if m == "base" else "#1f6fb2", zorder=3)
+        ax.annotate(f"{vals[m]:.4f}", (hi + pad * 0.92, i), ha="right", va="center",
+                    fontsize=6.6, color="#333")
+    ax.set_yticks(range(len(names)))
+    ax.set_yticklabels([ABL_LABEL[m] for m in names], fontsize=7.6)
+    ax.set_xlim(lo - pad, hi + pad)
+    ax.set_ylim(len(names) - 0.4, -0.9)
+    ax.set_xlabel("AUC-PR（2 折均值；虚线为默认配置）", fontsize=8)
+    ax.grid(axis="x", alpha=0.22, lw=0.5)
+    ax.set_axisbelow(True)
+    ax.invert_yaxis()
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+
+    ax = axes[1]
+    OFF = {"base": (6, 1, "left"), "T100": (-6, -7, "right"), "T500": (5, 4, "left"),
+           "linear": (8, 7, "left"), "no_ema": (6, -3, "left"), "steps_4k": (6, -4, "left"),
+           "steps_16k": (6, -1, "left"), "small_net": (-6, 3, "right")}
+    for m in names:
+        ax.scatter(agg["q_mmd_mean"][m], agg["ap_mean"][m], s=26, lw=0,
+                   color="#c1121f" if m == "base" else "#1f6fb2", alpha=0.85)
+        dx, dy, ha = OFF.get(m, (4, 3, "left"))
+        ax.annotate(ABL_LABEL[m], (agg["q_mmd_mean"][m], agg["ap_mean"][m]),
+                    textcoords="offset points", xytext=(dx, dy), ha=ha,
+                    fontsize=6.2, color="#444")
+    ax.set_xlabel("MMD²（生成质量，越小越好）", fontsize=8)
+    ax.set_ylabel("AUC-PR", fontsize=8)
+    ax.grid(alpha=0.2, lw=0.5)
+    ax.set_axisbelow(True)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
     fig.tight_layout()
     fig.savefig(FIG / "fig_ablation.png", bbox_inches="tight")
     plt.close(fig)
+    return agg.round(4).to_dict()
 
 
 if __name__ == "__main__":
