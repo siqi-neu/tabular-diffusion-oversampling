@@ -9,11 +9,10 @@ __pycache__/
 .venv/
 venv/
 
-# results / artifacts (regenerate with `make all`)
-results/*.csv
+# run log (results/*.csv and figures/*.png are committed on purpose:
+# they let the report and figures be rebuilt without re-running the sweep)
 results/*.log
-figures/*.png
-figures/*.pdf
+report/p-*.png
 
 # macOS
 .DS_Store

@@ -15,7 +15,8 @@ from scipy.stats import wilcoxon
 
 ROOT = Path(__file__).resolve().parent.parent
 RES, FIG = ROOT / "results", ROOT / "figures"
-FIG.mkdir(exist_ok=True)
+if not FIG.exists():
+    FIG.mkdir(parents=True)
 
 for f in ["/System/Library/Fonts/Hiragino Sans GB.ttc",
           "/System/Library/Fonts/Supplemental/Songti.ttc"]:
@@ -39,13 +40,36 @@ PAL = {"none": "#8c8c8c", "class_weight": "#b08968", "ros": "#a5a58d", "smote": 
 
 
 def load(stage):
+    """Load a stage and substitute the raw-SMOTE arm computed by `--stage repair`.
+
+    The main/grid sweeps were run before the `repair` flag was split out, so their
+    `smote` rows already carry the argmax projection. `repair.csv` recomputes that arm
+    with the projection disabled (same seeds), which is what `make main` now produces.
+    """
     p = RES / f"{stage}.csv"
-    return pd.read_csv(p) if p.exists() else pd.DataFrame()
+    if not p.exists():
+        return pd.DataFrame()
+    df = pd.read_csv(p)
+    rep = RES / "repair.csv"
+    if rep.exists() and not df.empty:
+        r = pd.read_csv(rep)
+        keys = set(zip(df.dataset, df.ratio))
+        r = r[[(d, q) in keys for d, q in zip(r.dataset, r.ratio)]]
+        df = df[df.method != "smote"]
+        df = pd.concat([df, r[r.method == "smote"]], ignore_index=True)
+    return df
 
 
 # ------------------------------------------------------------------ summary + tests
 def summarise(df: pd.DataFrame, metric="ap"):
-    """mean/std per (dataset, method, clf) and paired comparison against the untreated arm."""
+    """mean/std per (dataset, method, clf) and paired comparison against the untreated arm.
+
+    Restrict to mult == "balance" first: the diffusion arm has extra rows for the
+    synthetic-quantity sweep, and averaging over them would silently mix different
+    budgets into the headline number.
+    """
+    if "mult" in df.columns:
+        df = df[df.mult == "balance"]
     rows = []
     for (ds, clf), g in df.groupby(["dataset", "clf"]):
         base = g[g.method == "none"].set_index("fold")[metric]
@@ -62,6 +86,7 @@ def summarise(df: pd.DataFrame, metric="ap"):
             rows.append(dict(dataset=ds, clf=clf, method=m, mean=float(s.mean()),
                              std=float(s.std(ddof=1)) if len(s) > 1 else 0.0,
                              delta=float(d.mean()) if len(d) else np.nan,
+                             wins=int((d > 0).sum()) if len(d) else 0,
                              p_value=p, n=len(s)))
     return pd.DataFrame(rows)
 
@@ -79,26 +104,38 @@ def to_markdown(df: pd.DataFrame, metric_name="AUC-PR") -> str:
 
 # ------------------------------------------------------------------ figures
 def fig_main(df, metric="ap"):
+    """Dot-and-whisker plot: AUC-PR per arm. A truncated y-axis is used on purpose so
+    that the (small) differences are visible; the axis limits are printed in the caption."""
+    RATIO_TXT = {"bank": "7.5 : 1", "adult": "3.2 : 1", "credit": "3.5 : 1"}
     ds_list = [d for d in ["bank", "adult", "credit"] if d in set(df.dataset)]
-    fig, axes = plt.subplots(1, len(ds_list), figsize=(3.1 * len(ds_list), 2.7), sharey=False)
+    fig, axes = plt.subplots(1, len(ds_list), figsize=(3.0 * len(ds_list), 2.75))
     axes = np.atleast_1d(axes)
+    info = {}
     for ax, ds in zip(axes, ds_list):
         g = df[(df.dataset == ds) & (df.clf == "hgb") & (df.mult == "balance")]
-        agg = g.groupby("method")[metric].agg(["mean", "std"]).reindex(
-            [m for m in LABEL if m in set(g.method)])
-        ax.bar(range(len(agg)), agg["mean"], yerr=agg["std"], capsize=2.2,
-               color=[PAL[m] for m in agg.index], edgecolor="none", width=0.72)
-        ax.set_xticks(range(len(agg)))
-        ax.set_xticklabels([LABEL[m] for m in agg.index], rotation=38, ha="right", fontsize=7.4)
-        ax.set_title(f"{DS[ds]}（负样本/正样本 = {g_ratio(g):.0f}:1）", fontsize=8.6)
-        ax.grid(axis="y", alpha=0.22, lw=0.5)
+        order = [m for m in LABEL if m in set(g.method)]
+        for i, m in enumerate(order):
+            v = g[g.method == m][metric]
+            ax.errorbar([i], [v.mean()], yerr=[v.std(ddof=1)], fmt="o", ms=5.2,
+                        color=PAL[m], capsize=2.6, lw=1.2, zorder=3)
+        ax.set_xticks(range(len(order)))
+        ax.set_xticklabels([LABEL[m] for m in order], rotation=40, ha="right", fontsize=7.2)
+        ax.set_title(f"{DS[ds]}（{RATIO_TXT[ds]}）", fontsize=8.8)
+        vals = g[metric]
+        lo, hi = vals.min(), vals.max()
+        pad = max(0.006, (hi - lo) * 0.45)
+        ax.set_ylim(lo - pad, hi + pad)
+        info[ds] = (round(lo - pad, 4), round(hi + pad, 4))
+        ax.grid(axis="y", alpha=0.25, lw=0.5)
         ax.set_axisbelow(True)
-        for s in ("top", "right"):
-            ax.spines[s].set_visible(False)
-    axes[0].set_ylabel("AUC-PR（5 折均值，误差棒为标准差）", fontsize=8.2)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+    axes[0].set_ylabel("AUC-PR（5 折均值 ± 标准差）", fontsize=8.4)
     fig.tight_layout()
     fig.savefig(FIG / "fig_main_ap.png", bbox_inches="tight")
     plt.close(fig)
+    print("fig_main ylim:", info)
+    return info
 
 
 def g_ratio(g):
@@ -108,29 +145,57 @@ def g_ratio(g):
 
 
 def fig_grid(df):
-    g = df[df.mult == "balance"]
-    base = g[g.method == "none"].groupby(["dataset", "ratio", "fold"])["ap"].mean()
-    rows = []
-    for (ds, ratio, fold), v in g.groupby(["dataset", "ratio", "fold"])["ap"].mean().items():
-        rows.append(dict(dataset=ds, ratio=ratio, fold=fold, ap=v))
-    piv = pd.DataFrame(rows)
-    piv["delta"] = piv.apply(lambda r: r.ap - base.loc[(r.dataset, r.ratio, r.fold)], axis=1)
+    """ΔAUC-PR of the diffusion arm relative to no-treatment, across imbalance ratios.
 
-    fig, ax = plt.subplots(figsize=(4.6, 2.5))
-    order = sorted(piv.ratio.unique(), key=lambda s: int(s.split(":")[1]) if ":" in s else 0)
-    xs = np.arange(len(order))
-    for i, ds in enumerate(sorted(piv.dataset.unique())):
-        s = piv[piv.dataset == ds].groupby("ratio")["delta"].mean().reindex(order)
-        ax.plot(xs, s.to_numpy(), "o-", label=DS.get(ds, ds), lw=1.5, ms=4)
-    ax.axhline(0, color="#666", lw=0.8, ls="--")
-    ax.set_xticks(xs); ax.set_xticklabels(order)
-    ax.set_xlabel("人为设置的不平衡比（负样本 : 正样本）")
-    ax.set_ylabel("ΔAUC-PR（相对无处理）")
-    ax.legend(frameon=False, fontsize=8)
-    ax.grid(alpha=0.22, lw=0.5)
+    The grid stage only contains the constructed ratios (1:25, 1:100); the natural ratio
+    of each dataset is taken from the main stage so that three points share one axis.
+    """
+    g = df[df.mult == "balance"]
+    grid_ds = set(g.dataset)               # only datasets that were swept over ratios
+    m = load("main")                       # natural ratio comes from the main stage
+    if not m.empty:
+        m = m[m.dataset.isin(grid_ds)]
+        g = pd.concat([g, m[(m.mult == "balance") & m.method.isin(["diffusion", "none"])]],
+                      ignore_index=True)
+    if g.empty:
+        return
+    key = ["dataset", "ratio", "clf", "fold"]
+    arm = g[g.method == "diffusion"].groupby(key)["ap"].mean().rename("arm").reset_index()
+    base = g[g.method == "none"].groupby(key)["ap"].mean().rename("base").reset_index()
+    piv = arm.merge(base, on=key, how="inner")
+    piv["delta"] = piv.arm - piv.base
+    if piv.empty:
+        return
+
+    order = [r for r in ["natural", "1:25", "1:100"] if r in set(piv.ratio)]
+    fig, axes = plt.subplots(1, 2, figsize=(6.6, 2.45))
+    for clf, ax, title in zip(["lr", "hgb"], axes, ["逻辑回归", "梯度提升树"]):
+        sub = piv[piv.clf == clf]
+        for ds, gd in sub.groupby("dataset"):
+            st = gd.groupby("ratio")["delta"].agg(["mean", "std"]).reindex(order)
+            xs = [i for i, r in enumerate(order) if np.isfinite(st["mean"].iloc[i])]
+            if not xs:
+                continue
+            ys = st["mean"].to_numpy()[xs]
+            es = st["std"].to_numpy()[xs]
+            ax.errorbar(xs, ys, yerr=es, marker="o", ms=4, lw=1.4, capsize=2.2,
+                        label=DS.get(ds, ds))
+        ax.axhline(0, color="#666", lw=0.8, ls="--")
+        ax.set_xticks(range(len(order)))
+        ax.set_xticklabels(order)
+        ax.set_xlim(-0.35, len(order) - 0.65)
+        ax.set_xlabel("不平衡比（负 : 正）", fontsize=8)
+        ax.set_title(title, fontsize=8.6)
+        ax.grid(alpha=0.22, lw=0.5)
+        ax.set_axisbelow(True)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+    axes[0].set_ylabel("ΔAUC-PR（扩散 vs 无处理）", fontsize=8)
+    axes[0].legend(frameon=False, fontsize=7, loc="best")
     fig.tight_layout()
     fig.savefig(FIG / "fig_grid_delta.png", bbox_inches="tight")
     plt.close(fig)
+    pd.DataFrame(piv).to_csv(RES / "summary_grid_delta.csv", index=False)
 
 
 def fig_mult(df, metric="ap"):
@@ -144,10 +209,15 @@ def fig_mult(df, metric="ap"):
         for clf in ["lr", "hgb"]:
             s = g[(g.dataset == ds) & (g.clf == clf)].groupby("mult")[metric].agg(["mean", "std"])
             ax.errorbar(s.index, s["mean"], yerr=s["std"], marker="o", ms=3.4, lw=1.3,
-                        capsize=2, label=CLF[clf])
-        base = df[(df.dataset == ds) & (df.method == "none") & (df.clf == "lr")][metric].mean()
-        ax.axhline(base, color="#888", ls=":", lw=1)
+                        capsize=2, label=CLF[clf],
+                        color="#1f6fb2" if clf == "lr" else "#d97706")
+        for clf, col in (("lr", "#1f6fb2"), ("hgb", "#d97706")):
+            base = df[(df.dataset == ds) & (df.method == "none") & (df.clf == clf)][metric].mean()
+            ax.axhline(base, color=col, ls=":", lw=0.9, alpha=0.75)
         ax.set_xscale("log")
+        ax.set_xticks([0.25, 0.5, 1, 2, 4])
+        ax.set_xticklabels(["0.25", "0.5", "1", "2", "4"])
+        ax.minorticks_off()
         ax.set_xlabel("合成量 / 真实少数类样本数")
         ax.set_title(DS.get(ds, ds), fontsize=8.6)
         ax.grid(alpha=0.22, lw=0.5)
@@ -158,37 +228,61 @@ def fig_mult(df, metric="ap"):
     plt.close(fig)
 
 
-def fig_quality():
-    p = RES / "main_quality.csv"
+def _quality_table():
+    """Join per-fold generator quality with the downstream delta of the diffusion arm."""
+    q = RES / "main_quality.csv"
     main = load("main")
-    if not p.exists() or main.empty:
-        return
-    q = pd.read_csv(p)
+    if not q.exists() or main.empty:
+        return pd.DataFrame()
+    q = pd.read_csv(q)
     rows = []
     for _, r in q.iterrows():
-        b = main[(main.dataset == r.dataset) & (main.fold == r.fold) &
-                 (main.clf == "hgb") & (main.method == "none")]["ap"]
-        d = main[(main.dataset == r.dataset) & (main.fold == r.fold) &
-                 (main.clf == "hgb") & (main.method == "diffusion") & (main.mult == "balance")]["ap"]
-        if len(b) and len(d):
-            rows.append(dict(dataset=r.dataset, nn_acc=r.nn_acc, mmd=r.mmd,
-                             coverage=r.coverage, delta=float(d.iloc[0] - b.iloc[0])))
-    if not rows:
+        sel = dict(dataset=r.dataset, fold=r.fold, method="none", mult="balance")
+        base = main[(main.dataset == sel["dataset"]) & (main.fold == sel["fold"]) &
+                    (main.method == "none") & (main.mult == "balance")]
+        arm = main[(main.dataset == r.dataset) & (main.fold == r.fold) &
+                   (main.method == "diffusion") & (main.mult == "balance")]
+        for clf in ["lr", "hgb"]:
+            b = base[base.clf == clf]["ap"]
+            a = arm[arm.clf == clf]["ap"]
+            if len(b) and len(a):
+                rows.append(dict(dataset=r.dataset, fold=r.fold, clf=clf,
+                                 nn_acc=r.nn_acc, mmd=r.mmd, coverage=r.coverage,
+                                 diversity=r.diversity,
+                                 delta=float(a.iloc[0] - b.iloc[0]),
+                                 rel=float((a.iloc[0] - b.iloc[0]) / b.iloc[0])))
+    return pd.DataFrame(rows)
+
+
+def fig_quality():
+    d = _quality_table()
+    if d.empty:
         return
-    d = pd.DataFrame(rows)
-    fig, axes = plt.subplots(1, 3, figsize=(7.4, 2.3))
-    for ax, (col, lab) in zip(axes, [("mmd", "MMD²（越低越好）"), ("nn_acc", "1-NN 两样本准确率"),
-                                     ("coverage", "模式覆盖率")]):
-        for ds, g in d.groupby("dataset"):
-            ax.scatter(g[col], g.delta, s=22, alpha=0.85, label=DS.get(ds, ds), lw=0)
+    from scipy.stats import spearmanr
+    corr = []
+    for clf in ["lr", "hgb"]:
+        g = d[d.clf == clf]
+        for col in ["coverage", "mmd", "nn_acc", "diversity"]:
+            if g[col].nunique() > 2:
+                rho, p = spearmanr(g[col], g["rel"])
+                corr.append(dict(clf=clf, metric=col, rho=float(rho), p=float(p), n=len(g)))
+    pd.DataFrame(corr).to_csv(RES / "summary_quality_corr.csv", index=False)
+
+    fig, axes = plt.subplots(1, 2, figsize=(6.6, 2.5))
+    for ax, (col, lab) in zip(axes, [("coverage", "模式覆盖率"), ("mmd", "MMD²")]):
+        for clf, mk in (("lr", "o"), ("hgb", "s")):
+            for ds, g in d[d.clf == clf].groupby("dataset"):
+                ax.scatter(g[col], g.rel * 100, s=24, marker=mk, alpha=0.85, lw=0,
+                           label=f"{DS.get(ds, ds)}·{CLF[clf]}" if ax is axes[0] else None)
         ax.axhline(0, color="#888", ls="--", lw=0.8)
         ax.set_xlabel(lab, fontsize=8)
         ax.grid(alpha=0.2, lw=0.5)
-    axes[0].set_ylabel("ΔAUC-PR（扩散 vs 无处理）", fontsize=8)
-    axes[0].legend(frameon=False, fontsize=7)
+    axes[0].set_ylabel("相对 ΔAUC-PR（%）", fontsize=8)
+    axes[0].legend(frameon=False, fontsize=6.2, ncol=1, loc="lower left")
     fig.tight_layout()
     fig.savefig(FIG / "fig_quality.png", bbox_inches="tight")
     plt.close(fig)
+    return corr
 
 
 def fig_ablation():

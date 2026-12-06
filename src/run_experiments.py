@@ -87,6 +87,17 @@ def run_setting(dataset: str, ratio: float | None, k_folds: int, methods: list,
         # 10x the minority class so that extreme ratios (1:100) stay computationally feasible
         mult_balance = float(np.clip(n_neg / max(n_pos, 1) - 1.0, 0.05, MAX_MULT))
 
+        # resume support: if every cell of this fold is already on disk, skip the fold
+        # entirely instead of re-training the generator (a fold costs 70-165 s of training)
+        cells = [(m, mm, c) for m in methods
+                 for mm in (["balance"] + (mults or []) if m == "diffusion" else ["balance"])
+                 for c in clfs]
+        if all(already_done(out, dict(dataset=dataset, ratio=ratio_label, fold=fi,
+                                      method=m, clf=c, mult=mm)) for m, mm, c in cells) \
+           and already_done(qual, dict(dataset=dataset, ratio=ratio_label, fold=fi)):
+            print(f"   fold {fi} skipped (already on disk)", flush=True)
+            continue
+
         need_gen = "diffusion" in methods
         model, gen_s = None, 0.0
         if need_gen:
@@ -139,7 +150,7 @@ ABLATIONS = {
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", required=True,
-                    choices=["main", "grid", "ablation", "smoke"])
+                    choices=["main", "grid", "ablation", "smoke", "repair"])
     ap.add_argument("--folds", type=int, default=5)
     args = ap.parse_args()
 
@@ -156,6 +167,34 @@ def main():
             for ratio in [25.0, 100.0]:
                 run_setting(ds, ratio, args.folds, GRID_METHODS, ["lr", "hgb"],
                             None, "grid", GEN_CFG)
+    elif args.stage == "repair":
+        # Recompute the raw-vs-projected SMOTE pair on every setting used by main/grid.
+        # Seeds are identical to those stages, so the numbers are the ones `make main`
+        # would produce with the (now default) repair=False behaviour.
+        out = RES / "repair.csv"
+        settings = [("bank", None), ("adult", None), ("credit", None),
+                    ("bank", 25.0), ("bank", 100.0), ("credit", 25.0), ("credit", 100.0)]
+        for ds, ratio in settings:
+            df_all = D.load_dataset(ds)
+            ratio_label = "natural" if ratio is None else f"1:{int(ratio)}"
+            if ratio is not None:
+                df_all = D.subsample_minority(df_all, ratio, seed=42)
+            for fi, (tr_idx, te_idx) in enumerate(D.folds(df_all, k=args.folds, seed=42)):
+                tr, te = df_all.iloc[tr_idx], df_all.iloc[te_idx]
+                enc = D.Encoder().fit(tr)
+                n_pos = int((tr.y == 1).sum()); n_neg = int((tr.y == 0).sum())
+                mb = float(np.clip(n_neg / max(n_pos, 1) - 1.0, 0.05, MAX_MULT))
+                for method in ["smote", "smote_repair"]:
+                    for clf in ["lr", "hgb"]:
+                        key = dict(dataset=ds, ratio=ratio_label, fold=fi,
+                                   method=method, clf=clf, mult="balance")
+                        if already_done(out, key):
+                            continue
+                        r = E.run_cell(enc, tr, te, method, clf, seed=42, synth_mult=mb)
+                        r.update(key, stage="repair", n_neg=n_neg, gen_seconds=0.0)
+                        append(out, r)
+            print(f"[repair] {ds} {ratio_label} done", flush=True)
+
     elif args.stage == "ablation":
         for name, over in ABLATIONS.items():
             cfg = dict(GEN_CFG, **over)

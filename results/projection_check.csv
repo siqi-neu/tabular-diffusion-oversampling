@@ -1,0 +1,3 @@
+dataset,smote_validity_raw,diffusion_validity_raw,diffusion_validity_projected,n_synthetic,gen_seconds
+bank,0.39554609109940086,0.0,1.0,27706,71.4182641506195
+credit,0.9921548117154811,0.0,1.0,13384,95.56375575065613

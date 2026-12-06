@@ -64,7 +64,7 @@ def generate(model, n: int, cfg: dict, seed: int) -> np.ndarray:
 # --------------------------------------------------------------------------- one cell
 def run_cell(spec_enc, df_train, df_test, method: str, clf_name: str, seed: int = 0,
              synth: np.ndarray | None = None, synth_mult: float = 1.0,
-             repair: bool = True) -> dict:
+             repair: bool = False) -> dict:
     """Evaluate one (method, classifier) combination on one fold.
 
     spec_enc : Encoder fitted on df_train only (no leakage from the test fold)
@@ -100,7 +100,7 @@ def run_cell(spec_enc, df_train, df_test, method: str, clf_name: str, seed: int 
             X_fit, y_fit = kit.fit_resample(X_tr, y_tr)
         new = X_fit[len(X_tr):]
         extra["synth_validity"] = validity(new, spec_enc.spec) if len(new) else 1.0
-        if (repair or method == "smote_repair") and len(new):
+        if (repair or method == "smote_repair") and len(new):   # only the repaired arm is projected
             X_fit = np.vstack([X_tr, repair_onehot(new, spec_enc.spec)])
     elif method == "diffusion":
         if synth is None:
